@@ -403,7 +403,7 @@
     <!-- Passo 2a: número compartilhado — escolher quem está confirmando -->
     <div class="rsvp-identified rsvp-step" id="rsvpChooseStep" hidden>
       <p class="rsvp-hello">Este WhatsApp está cadastrado para dois convidados.</p>
-      <p class="rsvp-ask">Quem está confirmando?</p>
+      <p class="rsvp-ask" id="rsvpChooseAsk">Quem está confirmando?</p>
       <div class="rsvp-choose" id="rsvpChooseList"></div>
       <button class="btn-other" type="button" data-rsvp-reset>Usar outro número</button>
     </div>
@@ -544,6 +544,14 @@
      PBKDF2-SHA256 (600 mil iterações, salt aleatório) calculado na
      publicação, e a conferência roda no navegador via WebCrypto.
      Telefone fora da lista é barrado aqui, com alerta, e nada é enviado.
+     Identificado o convidado, antes de mostrar os botões a página consulta
+     a ponte (GET /status?hash=...) para saber se já existe resposta para
+     aquele nome: se já houver (confirmado ou recusado), mostra que a
+     resposta já foi registrada e não oferece confirmar de novo — em número
+     compartilhado, a conferência é por nome, então quem ainda não respondeu
+     continua podendo responder. Se a consulta falhar, os botões aparecem,
+     mas o envio continua protegido: se a ponte responder jaRegistrado, a
+     página mostra a resposta anterior em vez de registrar outra.
      Só depois de validar, os botões Confirmo presença / Não poderei ir
      enviam a resposta direto desta página para a ponte de confirmação no
      domínio próprio (confirmacao.jlxcorp.com.br), que grava no CRM de
@@ -573,6 +581,7 @@
   /* Ponte de confirmação no domínio próprio: recebe a resposta validada
      e grava no CRM de convidados. */
   var CONFIRM_URL = "https://confirmacao.jlxcorp.com.br/confirmar";
+  var STATUS_URL = "https://confirmacao.jlxcorp.com.br/status";
   var ALERT_NOT_REGISTERED =
     "Este telefone não está cadastrado na lista de convidados. Confira o número e tente novamente.";
 
@@ -610,33 +619,159 @@
       return { found: guests.length > 0, guests: guests, phoneHash: hash };
     });
   }
-  /* Envia a resposta à ponte. Só resolve com resposta ok dela; qualquer
-     falha de rede, HTTP de erro ou corpo indicando erro rejeita. */
-  function sendAnswer(guest, phoneHash, answer) {
-    var controller = window.AbortController ? new AbortController() : null;
-    var timer = controller ? setTimeout(function () { controller.abort(); }, 20000) : null;
-    function done() { if (timer) clearTimeout(timer); }
-    return fetch(CONFIRM_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: guest.name, phoneHash: phoneHash, answer: answer }),
-      signal: controller ? controller.signal : undefined
-    }).then(function (response) {
-      done();
-      if (!response.ok) throw new Error("ponte-http-" + response.status);
-      return response.text().then(function (text) {
-        if (!text) return;
-        try {
-          var data = JSON.parse(text);
-          if (data && data.ok === false) throw new Error("ponte-recusou");
-        } catch (err) {
-          if (err && err.message === "ponte-recusou") throw err;
-          /* Corpo não-JSON com HTTP ok: vale o ok do HTTP. */
+  /* ---------- Resposta já registrada na ponte ----------
+     A consulta de status e o envio devolvem a resposta anterior em campos
+     como answer/resposta/status (por nome, em lista ou em mapa). As funções
+     abaixo normalizam esses formatos para "confirmado"/"recusado" por nome,
+     sem depender de um único desenho de JSON. */
+  function normalizeName(value) {
+    var text = String(value == null ? "" : value).trim().toLowerCase();
+    if (text.normalize) {
+      text = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    }
+    return text.replace(/\s+/g, " ");
+  }
+  function normalizeAnswer(value) {
+    if (typeof value !== "string") return null;
+    var text = normalizeName(value);
+    if (!text) return null;
+    if (text.indexOf("recus") !== -1 || text.indexOf("nao poderei") !== -1 ||
+        text.indexOf("nao vou") !== -1 || text.indexOf("nao irei") !== -1 ||
+        text.indexOf("ausent") !== -1 || text.indexOf("ausencia") !== -1 ||
+        text === "nao" || text === "no" || text === "declined") {
+      return "recusado";
+    }
+    if (text.indexOf("confirm") !== -1 || text === "sim" || text === "yes" ||
+        text === "vou" || text === "irei" || text === "presente" ||
+        text === "confirmed") {
+      return "confirmado";
+    }
+    return null;
+  }
+  function answerFromRecord(record) {
+    if (!record || typeof record !== "object") return null;
+    if (record.recusado === true) return "recusado";
+    if (record.confirmado === true) return "confirmado";
+    var fields = ["respostaAnterior", "answerAnterior", "previousAnswer",
+      "respostaRegistrada", "statusAnterior", "answer", "resposta",
+      "confirmacao", "status", "situacao"];
+    for (var i = 0; i < fields.length; i++) {
+      var answer = normalizeAnswer(record[fields[i]]);
+      if (answer) return answer;
+    }
+    return null;
+  }
+  function nameFromRecord(record) {
+    if (!record || typeof record !== "object") return "";
+    var fields = ["name", "nome", "guestName", "nomeConvidado", "guest", "convidado"];
+    for (var i = 0; i < fields.length; i++) {
+      if (typeof record[fields[i]] === "string" && record[fields[i]].trim()) {
+        return record[fields[i]];
+      }
+    }
+    return "";
+  }
+  function extractRegisteredAnswers(data) {
+    var byName = {};
+    var unnamed = null;
+    function collect(node, depth) {
+      if (!node || depth > 6) return;
+      if (Array.isArray(node)) {
+        node.forEach(function (item) { collect(item, depth + 1); });
+        return;
+      }
+      if (typeof node !== "object") return;
+      var name = nameFromRecord(node);
+      var answer = answerFromRecord(node);
+      if (answer) {
+        if (name) byName[normalizeName(name)] = answer;
+        else if (!unnamed) unnamed = answer;
+      }
+      Object.keys(node).forEach(function (key) {
+        var value = node[key];
+        if (Array.isArray(value)) {
+          collect(value, depth + 1);
+        } else if (value && typeof value === "object") {
+          /* Mapa nome -> resposta, ou objeto aninhado da ponte. */
+          var nestedAnswer = answerFromRecord(value);
+          if (nestedAnswer && !nameFromRecord(value) &&
+              key !== "data" && key !== "resultado" && key !== "result") {
+            byName[normalizeName(key)] = nestedAnswer;
+          }
+          collect(value, depth + 1);
+        } else if (typeof value === "string") {
+          /* Mapa nome -> "confirmado"/"recusado". */
+          var mapAnswer = normalizeAnswer(value);
+          var knownField = /^(ok|name|nome|answer|resposta|status|situacao|confirmacao|hash|phoneHash|jaRegistrado)$/.test(key);
+          if (mapAnswer && !knownField && !name) {
+            byName[normalizeName(key)] = mapAnswer;
+          }
         }
+      });
+    }
+    collect(data, 0);
+    return { byName: byName, unnamed: unnamed };
+  }
+  function isAlreadyRegistered(data) {
+    if (!data || typeof data !== "object") return false;
+    return data.jaRegistrado === true || data.jaRegistrado === "true" ||
+      data.ja_registrado === true || data.alreadyRegistered === true;
+  }
+  function previousAnswerFrom(data, guest) {
+    var extracted = extractRegisteredAnswers(data);
+    return extracted.byName[normalizeName(guest.name)] || extracted.unnamed ||
+      answerFromRecord(data);
+  }
+  function fetchJson(url, options, timeoutMs) {
+    var controller = window.AbortController ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
+    function done() { if (timer) clearTimeout(timer); }
+    if (controller) options.signal = controller.signal;
+    return fetch(url, options).then(function (response) {
+      return response.text().then(function (text) {
+        done();
+        var data = null;
+        if (text) {
+          try { data = JSON.parse(text); } catch (err) { data = null; }
+        }
+        return { response: response, data: data };
+      }, function (err) {
+        done();
+        throw err;
       });
     }, function (err) {
       done();
       throw err;
+    });
+  }
+  /* Consulta, antes dos botões, se já há resposta registrada para este
+     telefone. Rejeita em qualquer falha — quem chama mantém os botões. */
+  function fetchRegisteredAnswers(phoneHash) {
+    return fetchJson(
+      STATUS_URL + "?hash=" + encodeURIComponent(phoneHash),
+      { method: "GET", headers: { "Accept": "application/json" }, cache: "no-store" },
+      12000
+    ).then(function (result) {
+      if (!result.response.ok || !result.data || result.data.ok === false) {
+        throw new Error("status-indisponivel");
+      }
+      return extractRegisteredAnswers(result.data);
+    });
+  }
+  /* Envia a resposta à ponte e devolve o JSON dela. Se a ponte disser que
+     já havia resposta (jaRegistrado), devolve mesmo assim para a página
+     mostrar a resposta anterior; qualquer outra falha rejeita. */
+  function sendAnswer(guest, phoneHash, answer) {
+    return fetchJson(CONFIRM_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: guest.name, phoneHash: phoneHash, answer: answer }),
+      cache: "no-store"
+    }, 20000).then(function (result) {
+      if (isAlreadyRegistered(result.data)) return result.data;
+      if (!result.response.ok) throw new Error("ponte-http-" + result.response.status);
+      if (result.data && result.data.ok === false) throw new Error("ponte-recusou");
+      return result.data || {};
     });
   }
 
@@ -646,14 +781,19 @@
   var identifyBtn = document.getElementById("rsvpIdentifyBtn");
   var chooseStep = document.getElementById("rsvpChooseStep");
   var chooseList = document.getElementById("rsvpChooseList");
+  var chooseAsk = document.getElementById("rsvpChooseAsk");
   var answerStep = document.getElementById("rsvpAnswerStep");
   var doneStep = document.getElementById("rsvpDoneStep");
   var yesBtn = document.getElementById("rsvpYesBtn");
   var noBtn = document.getElementById("rsvpNoBtn");
   var currentPhone = "";
   var currentPhoneHash = "";
+  var currentGuests = [];
   var chosenGuest = null;
+  var identifying = false;
+  var checkingGuest = false;
   var sendingAnswer = false;
+  var rsvpFlowId = 0;
 
   function showAlert(message) {
     rsvpAlert.textContent = message;
@@ -698,13 +838,17 @@
     clearAlert();
   });
 
-  function showAlreadyAnswered(guest) {
-    var answerText = guest.status === "confirmado"
-      ? "presença confirmada"
-      : "não poderá ir";
+  function showAlreadyAnswered(guest, answer) {
+    var registered = answer || guest.status;
+    var answerText = registered === "confirmado"
+      ? ": presença confirmada"
+      : registered === "recusado"
+        ? ": não poderá ir"
+        : "";
     document.getElementById("rsvpDoneText").textContent =
-      "A resposta de " + guest.name + " já está registrada: " + answerText +
-      ". Para alterar, fale com quem lhe enviou o convite.";
+      "Sua resposta já foi registrada, " + guest.name + answerText +
+      ". Não é possível confirmar novamente. " +
+      "Para alterar, fale com quem lhe enviou o convite.";
     showStep(doneStep);
   }
   function showAnswerStep(guest) {
@@ -721,17 +865,56 @@
         "celebração dos 50 anos da Eldorado Imóveis.";
     showStep(doneStep);
   }
+  function setChooseBusy(busy) {
+    chooseAsk.textContent = busy
+      ? "Verificando se já há resposta registrada…"
+      : "Quem está confirmando?";
+    chooseList.querySelectorAll("button").forEach(function (btn) {
+      btn.disabled = busy;
+    });
+  }
+  /* Antes de mostrar Confirmo presença / Não poderei ir, consulta a ponte
+     pelo hash do telefone e confere a resposta pelo nome do convidado —
+     em número compartilhado, quem já respondeu vê "já foi registrada" e o
+     outro continua podendo responder. Se a consulta falhar, os botões
+     aparecem e a trava fica no envio (jaRegistrado). O status que já veio
+     na lista publicada também barra uma nova confirmação. */
   function pickGuest(guest) {
+    if (checkingGuest) return Promise.resolve();
     clearAlert();
-    if (guest.status === "confirmado" || guest.status === "recusado") {
-      showAlreadyAnswered(guest);
-    } else {
-      showAnswerStep(guest);
-    }
+    chosenGuest = null;
+    checkingGuest = true;
+    var flowId = ++rsvpFlowId;
+    setChooseBusy(true);
+    var statusCheck = currentPhoneHash
+      ? fetchRegisteredAnswers(currentPhoneHash).then(function (extracted) {
+          return extracted.byName[normalizeName(guest.name)] ||
+            (currentGuests.length === 1 ? extracted.unnamed : null);
+        }, function () {
+          return null;
+        })
+      : Promise.resolve(null);
+    return statusCheck.then(function (bridgeAnswer) {
+      if (flowId !== rsvpFlowId) return;
+      checkingGuest = false;
+      setChooseBusy(false);
+      var answer = bridgeAnswer ||
+        (guest.status === "confirmado" || guest.status === "recusado"
+          ? guest.status
+          : null);
+      if (answer) {
+        guest.status = answer;
+        chosenGuest = null;
+        showAlreadyAnswered(guest, answer);
+      } else {
+        showAnswerStep(guest);
+      }
+    });
   }
 
   phoneForm.addEventListener("submit", function (event) {
     event.preventDefault();
+    if (identifying || checkingGuest) return;
     clearAlert();
     var digits = normalizePhone(phoneInput.value);
     if (digits.length < 10 || digits.length > 11) {
@@ -740,19 +923,24 @@
       return;
     }
     currentPhone = digits;
+    identifying = true;
+    var flowId = ++rsvpFlowId;
     setBusy(identifyBtn, true, "Verificando…");
     identifyByPhone(digits).then(function (result) {
-      setBusy(identifyBtn, false);
+      if (flowId !== rsvpFlowId) return;
       currentPhoneHash = result.phoneHash || "";
-      if (!result.found || !result.guests || result.guests.length === 0) {
+      currentGuests = result.guests || [];
+      if (!result.found || currentGuests.length === 0) {
+        identifying = false;
+        setBusy(identifyBtn, false);
         showAlert(ALERT_NOT_REGISTERED);
         phoneInput.focus();
         phoneInput.select();
         return;
       }
-      if (result.guests.length > 1) {
+      if (currentGuests.length > 1) {
         chooseList.innerHTML = "";
-        result.guests.forEach(function (guest) {
+        currentGuests.forEach(function (guest) {
           var btn = document.createElement("button");
           btn.type = "button";
           btn.className = "btn-choose";
@@ -765,40 +953,66 @@
           btn.addEventListener("click", function () { pickGuest(guest); });
           chooseList.appendChild(btn);
         });
+        setChooseBusy(false);
+        identifying = false;
+        setBusy(identifyBtn, false);
         showStep(chooseStep);
         return;
       }
-      pickGuest(result.guests[0]);
+      /* Convidado único: pickGuest consulta o status antes dos botões e o
+         botão Continuar segue em "Verificando…" até a consulta terminar. */
+      var finishIdentifying = function () {
+        identifying = false;
+        setBusy(identifyBtn, false);
+      };
+      return pickGuest(currentGuests[0]).then(finishIdentifying, finishIdentifying);
     }).catch(function () {
+      if (flowId !== rsvpFlowId) return;
+      identifying = false;
       setBusy(identifyBtn, false);
       showAlert("Não foi possível verificar agora. Confira sua conexão e tente novamente.");
     });
   });
 
   /* Confirmo presença / Não poderei ir: envia direto à ponte e só mostra
-     sucesso após a resposta ok dela. Sem convidado validado, nada sai. */
+     sucesso após a resposta ok dela. Se a ponte responder jaRegistrado
+     (a consulta de status falhou ou a resposta entrou nesse meio-tempo),
+     mostra a resposta anterior e não registra outra. Sem convidado
+     validado, nada sai. */
   function answerWith(answer, btn) {
     if (!chosenGuest || !currentPhoneHash || sendingAnswer) return;
     clearAlert();
     sendingAnswer = true;
     var guest = chosenGuest;
+    var flowId = rsvpFlowId;
     setBusy(btn, true, "Enviando…");
     yesBtn.disabled = true;
     noBtn.disabled = true;
-    sendAnswer(guest, currentPhoneHash, answer).then(function () {
-      sendingAnswer = false;
-      setBusy(btn, false);
-      yesBtn.disabled = false;
-      noBtn.disabled = false;
+    sendAnswer(guest, currentPhoneHash, answer).then(function (data) {
+      if (flowId === rsvpFlowId) {
+        sendingAnswer = false;
+        setBusy(btn, false);
+        yesBtn.disabled = false;
+        noBtn.disabled = false;
+      }
+      if (isAlreadyRegistered(data)) {
+        var previousAnswer = previousAnswerFrom(data, guest);
+        if (previousAnswer) guest.status = previousAnswer;
+        chosenGuest = null;
+        if (flowId === rsvpFlowId) showAlreadyAnswered(guest, previousAnswer);
+        return;
+      }
       guest.status = answer;
-      showJustAnswered(guest, answer);
+      if (flowId === rsvpFlowId) showJustAnswered(guest, answer);
     }).catch(function () {
-      sendingAnswer = false;
-      setBusy(btn, false);
-      yesBtn.disabled = false;
-      noBtn.disabled = false;
-      showAlert("Não foi possível registrar sua resposta agora. " +
-        "Confira sua conexão e tente novamente tocando em uma das opções.");
+      if (flowId === rsvpFlowId) {
+        sendingAnswer = false;
+        setBusy(btn, false);
+        yesBtn.disabled = false;
+        noBtn.disabled = false;
+        showAlert("Não foi possível registrar sua resposta agora. " +
+          "Confira sua conexão e tente novamente tocando em uma das opções.");
+      }
     });
   }
   yesBtn.addEventListener("click", function () { answerWith("confirmado", yesBtn); });
@@ -807,9 +1021,16 @@
   document.querySelectorAll("[data-rsvp-reset]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       clearAlert();
+      rsvpFlowId++;
+      identifying = false;
+      checkingGuest = false;
+      sendingAnswer = false;
       currentPhone = "";
       currentPhoneHash = "";
+      currentGuests = [];
       chosenGuest = null;
+      setBusy(identifyBtn, false);
+      setChooseBusy(false);
       phoneInput.value = "";
       showStep(phoneForm);
       phoneInput.focus();
